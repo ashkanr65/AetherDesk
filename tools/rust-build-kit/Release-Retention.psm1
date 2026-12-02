@@ -120,6 +120,18 @@ function Get-ReleaseProtection($Context) {
     }
     return $paths
 }
+function ConvertTo-ReleaseSnapshotJson($Snapshot) {
+    if ($Snapshot.kind -eq 'directory') {
+        # The manifest's file order can vary with the PowerShell version
+        # and culture used to write it. Compare the same inventory order.
+        [string[]]$directories = @($Snapshot.directories)
+        [string[]]$files = @($Snapshot.files | ForEach-Object {ConvertTo-Json -InputObject $_ -Compress})
+        [Array]::Sort($directories, [StringComparer]::Ordinal)
+        [Array]::Sort($files, [StringComparer]::Ordinal)
+        $Snapshot = [ordered]@{path=$Snapshot.path;kind=$Snapshot.kind;directories=$directories;files=$files}
+    }
+    return ConvertTo-Json -InputObject $Snapshot -Depth 12 -Compress
+}
 function Assert-ReleaseRecord($Record,$Context,[string]$Root) {
     if ($Record.schema -ne 1 -or $Record.project -ne 'aetherdesk' -or $Record.projectRoot -ne $Context.Task.projectRoot -or
         $Record.packagesRoot -ne $Root -or $Record.stem -notmatch ('^'+$script:ReleaseStem+'$')) { throw 'Release ownership record does not match this project/output root.' }
@@ -131,7 +143,7 @@ function Assert-ReleaseRecord($Record,$Context,[string]$Root) {
             $name -notmatch ('^'+[regex]::Escape($Record.stem)+'_\d{8}_\d{6}_\d{3}\.zip$'))) {throw 'Recorded artifact is outside its release.'}
         if (Test-Path -LiteralPath $artifact.path) {
             $actual=Get-ReleaseSnapshot $artifact.path $Root
-            if (($actual|ConvertTo-Json -Depth 12 -Compress) -cne ($artifact|ConvertTo-Json -Depth 12 -Compress)) { throw 'Release was modified after completion; preserving user/runtime files.' }
+            if ((ConvertTo-ReleaseSnapshotJson $actual) -cne (ConvertTo-ReleaseSnapshotJson $artifact)) { throw 'Release was modified after completion; preserving user/runtime files.' }
         }
     }
     if (@($paths|Sort-Object -Unique).Count -ne $paths.Count -or $paths.Count -notin @(2,3) -or (Join-Path $Root $Record.stem) -notin $paths) {throw 'Incomplete or duplicated release ownership record.'}
@@ -179,15 +191,22 @@ function Complete-ProjectRelease {
     }
     foreach($record in $records) {
         try {
-            if (!@($record.artifacts|Where-Object {Test-Path -LiteralPath $_.path}).Count) {continue}
+            $present=@($record.artifacts | Where-Object {Test-Path -LiteralPath $_.path})
+            if (!$present.Count) {continue}
             if ([DateTimeOffset]$record.completedUtc -gt [DateTimeOffset]$current.completedUtc) {throw 'A newer release record exists; preserving it.'}
             Assert-ReleaseRecord $record $Context $root
-            foreach($artifact in $record.artifacts) {foreach($path in $protected){if(Test-ReleasePathOverlap $artifact.path $path){throw 'Release is installed, running or claimed by another active task.'}}}
+            $live=$protected
             if ($Apply) {
-                # Recheck immediately before moving. Windows file locks remain
-                # authoritative; failures defer the affected artifacts safely.
-                $live=@(Get-ReleaseProtection $Context)
-                foreach($artifact in $record.artifacts){foreach($path in $live){if(Test-ReleasePathOverlap $artifact.path $path){throw 'Release became active; preserving it.'}}}
+                # Recheck for a new process or task before moving any output.
+                $live+=@(Get-ReleaseProtection $Context)
+            }
+            $candidates=@(foreach($artifact in $present) {
+                if (@($live | Where-Object {Test-ReleasePathOverlap $artifact.path $_}).Count) {
+                    $result.preserved+=@((Split-Path $artifact.path -Leaf)+': Installed, running or claimed by another active task.')
+                } else {$artifact}
+            })
+            if (!$candidates.Count) {continue}
+            if ($Apply) {
                 # Persist legacy ownership before the first move, so an
                 # interruption can safely finish a partially retired set.
                 $recordPath=Join-Path $recordRoot ($record.stem+'.json')
@@ -196,7 +215,7 @@ function Complete-ProjectRelease {
                 $quarantine=Join-Path $Context.Task.work ('obsolete-releases\'+[guid]::NewGuid().ToString('N'))
                 $null=Assert-CleanupTree $quarantine $Context.Task.work
                 New-Item -ItemType Directory -Path $quarantine -Force|Out-Null
-                foreach($artifact in $record.artifacts) {
+                foreach($artifact in $candidates) {
                     if(!(Test-Path -LiteralPath $artifact.path)){continue}
                     $source=Assert-CleanupTree $artifact.path $root -Recurse -ForDeletion
                     $destination=Join-Path $quarantine (Split-Path $source -Leaf)
@@ -205,7 +224,7 @@ function Complete-ProjectRelease {
                     Move-Item -LiteralPath $source -Destination $destination -ErrorAction Stop
                     $result.queued+=@($source)
                 }
-            } else {$result.queued+=@($record.artifacts|Where-Object {Test-Path -LiteralPath $_.path}|ForEach-Object {$_.path})}
+            } else {$result.queued+=@($candidates | ForEach-Object {$_.path})}
         } catch {$result.preserved+=@($record.stem+': '+$_.Exception.Message)}
     }
     if ($Apply) {

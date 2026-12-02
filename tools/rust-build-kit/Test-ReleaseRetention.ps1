@@ -53,6 +53,13 @@ try {
     $dry=Complete-ProjectRelease $c (Packages $c) $current -BuildSucceeded
     Check ($dry.queued.Count -eq 3 -and (Test-Path -LiteralPath $old[0])) 'Dry run failed to preview the whole old release or changed it.'
     Check (@(Get-ChildItem -LiteralPath $recordRoot -File).Count -eq 1) 'Dry run wrote a registry record.'
+    $oldRecordPath=Join-Path $recordRoot ((Split-Path $old[0] -Leaf)+'.json')
+    $oldRecord=Get-Content -LiteralPath $oldRecordPath -Raw | ConvertFrom-Json
+    $folderRecord=$oldRecord.artifacts | Where-Object kind -eq 'directory'
+    [Array]::Reverse($folderRecord.files)
+    $oldRecord | ConvertTo-Json -Depth 16 | Set-Content -LiteralPath $oldRecordPath
+    $dry=Complete-ProjectRelease $c (Packages $c) $current -BuildSucceeded
+    Check ($dry.queued.Count -eq 3) 'A different manifest file order was mistaken for a changed package.'
     $r=Register-Release $c $current
     Check ($r.queued.Count -eq 0 -and (Test-Path -LiteralPath $old[0])) 'Build-Faster retention removed an old release.'
     $latest=Join-Path (Split-Path (Packages $c) -Parent) 'LATEST-ZIP.txt'
@@ -70,18 +77,26 @@ try {
 
     $c=New-Fixture;$old=@(New-Release $c 1);$null=Register-Release $c $old;$current=@(New-Release $c 2)
     & $module {param($p) $script:processPaths=@($p)} (Join-Path $old[0] 'AetherDesk.exe')
+    $dry=Complete-ProjectRelease $c (Packages $c) $current -BuildSucceeded
+    Check ($dry.queued.Count -eq 2 -and $old[0] -notin $dry.queued -and $dry.preserved.Count -eq 1) 'Dry run did not isolate the running portable folder.'
+    Check (@($old | Where-Object {Test-Path -LiteralPath $_}).Count -eq 3) 'Dry run changed the older outputs.'
     $r=Complete-ProjectRelease $c (Packages $c) $current -BuildSucceeded -Apply
-    Check ($r.queued.Count -eq 0 -and (Test-Path -LiteralPath $old[0])) 'A running portable copy was retired.'
+    Check ($r.queued.Count -eq 2 -and (Test-Path -LiteralPath $old[0]) -and !(Test-Path -LiteralPath $old[1]) -and !(Test-Path -LiteralPath $old[2])) 'The running portable copy was retired or its unused archives remained.'
+    & $module {$script:processPaths=@()}
+    $r=Complete-ProjectRelease $c (Packages $c) $current -BuildSucceeded -Apply
+    Check ($r.queued.Count -eq 1 -and !(Test-Path -LiteralPath $old[0])) 'An inactive folder could no longer be retired after its archives were removed.'
+
+    $c=New-Fixture;$old=@(New-Release $c 1);$null=Register-Release $c $old;$current=@(New-Release $c 2)
     & $module {param($p) $script:processPaths=@();$script:installPaths=@($p)} $old[0]
-    $r=Complete-ProjectRelease $c (Packages $c) $current -BuildSucceeded -Apply
-    Check ($r.queued.Count -eq 0 -and (Test-Path -LiteralPath $old[0])) 'Installed copy was retired.'
+    $r=Complete-ProjectRelease $c (Packages $c) $current -BuildSucceeded
+    Check ($r.queued.Count -eq 2 -and $old[0] -notin $r.queued) 'Installed copy was eligible for retirement.'
     & $module {$script:installPaths=@();$script:inventoryFails=$true}
     Reject {Complete-ProjectRelease $c (Packages $c) $current -BuildSucceeded -Apply} 'Unknown process state allowed release deletion.'
     Check (Test-Path -LiteralPath $old[0]) 'Inventory failure removed an old release.'
     & $module {$script:inventoryFails=$false}
     $other=New-Fixture;Add-ProjectArtifact $other (Join-Path $old[0] 'runtime') -Role required-runtime
-    $r=Complete-ProjectRelease $c (Packages $c) $current -BuildSucceeded -Apply
-    Check ($r.queued.Count -eq 0 -and (Test-Path -LiteralPath $old[0])) 'Another active task release claim was ignored.'
+    $r=Complete-ProjectRelease $c (Packages $c) $current -BuildSucceeded
+    Check ($r.queued.Count -eq 2 -and $old[0] -notin $r.queued) 'Another active task release claim was ignored.'
     $other.Task.resources=@();Save-ProjectTask $other.Task
     [IO.File]::WriteAllText((Join-Path $old[0] 'settings.json'),'user data')
     $r=Complete-ProjectRelease $c (Packages $c) $current -BuildSucceeded -Apply
@@ -132,7 +147,7 @@ try {
         function script:Get-ReleaseProcessPaths {$script:inventoryCalls++;if($script:inventoryCalls -gt 1){return $script:racePath};return @()}
     } (Join-Path $old[0] 'AetherDesk.exe')
     $r=Complete-ProjectRelease $c (Packages $c) $current -BuildSucceeded -Apply
-    Check ($r.queued.Count -eq 0 -and (Test-Path -LiteralPath $old[0])) 'A copy launched during retention was not rechecked.'
+    Check ($r.queued.Count -eq 2 -and (Test-Path -LiteralPath $old[0])) 'A copy launched during retention was not rechecked.'
 
     $runner=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'Run-Build-Step.ps1'))
     Check ($runner.IndexOf("`$buildStatus = 'Passed'") -lt $runner.IndexOf('$releasePlan=Complete-ProjectRelease')) 'Retention occurs before full build success.'

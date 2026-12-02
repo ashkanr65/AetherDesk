@@ -37,7 +37,10 @@ An interrupted cleanup is recovered through the same task ledger.
 This is explicitly authorized retention of generated release deliverables,
 separate from disposable build files. Installed and running applications are
 protected by installation paths, live executable paths, active-task claims and
-Windows file locks. Changed contents, additional user files, links, source/Git
+Windows file locks. Protection applies to each output path, so an old portable
+folder can stay open while its unused ZIP and installer are removed. A later
+full build can remove the folder after it closes. Changed contents, additional
+user files, links, source/Git
 directories and uncertain ownership are preserved with a visible explanation.
 Legacy releases without records are adopted only when package identity matches,
 their ZIP contains exactly the same files/bytes/directories, and any installer

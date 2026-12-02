@@ -30,6 +30,7 @@ mod monitoring;
 mod monitoring_data;
 mod navigation;
 mod notifications;
+mod postcard;
 mod preferences;
 mod process_health;
 mod process_job;
@@ -108,6 +109,7 @@ struct RustDesktop {
     show_logs: bool,
     show_help: bool,
     show_about: bool,
+    postcard: postcard::Postcard,
     show_migration: bool,
     migrate_credentials: bool,
     migration_master: String,
@@ -162,6 +164,7 @@ impl Default for RustDesktop {
             show_logs: false,
             show_help: false,
             show_about: false,
+            postcard: postcard::Postcard::default(),
             show_migration: false,
             migrate_credentials: false,
             migration_master: String::new(),
@@ -1035,11 +1038,14 @@ impl eframe::App for RustDesktop {
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
                             if brand_width >= 110.0 {
-                                let (logo, _) = ui.allocate_exact_size(
+                                let (logo, shield) = ui.allocate_exact_size(
                                     egui::vec2(26.0, 30.0),
-                                    egui::Sense::hover(),
+                                    egui::Sense::CLICK,
                                 );
                                 self.theme.logo(ui, self.dark, logo);
+                                if shield.clicked_by(egui::PointerButton::Primary) {
+                                    self.postcard.click_shield();
+                                }
                             }
                             ui.add(
                                 egui::Label::new(
@@ -1455,6 +1461,7 @@ impl eframe::App for RustDesktop {
             }
         }
         self.notifications.ui(ctx, self.dark);
+        self.postcard.show(ctx);
         self.updates.rendered();
         process_health::pulse(4);
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
