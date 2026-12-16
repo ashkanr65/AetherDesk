@@ -500,6 +500,8 @@ pub fn diff(left: &str, right: &str) -> Vec<DiffRow> {
 
 pub struct Tools {
     id: egui::Id,
+    scroll: egui::Vec2,
+    scroll_viewport: Option<egui::ViewportId>,
     revision: u64,
     pub language: String,
     pub width: usize,
@@ -531,6 +533,8 @@ impl Tools {
     pub fn new(path: &str) -> Self {
         Self {
             id: egui::Id::new(uuid::Uuid::new_v4()),
+            scroll: egui::Vec2::ZERO,
+            scroll_viewport: None,
             revision: 0,
             language: language(path),
             width: 4,
@@ -561,6 +565,9 @@ impl Tools {
     }
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+    pub fn focus(&self, ctx: &egui::Context) {
+        ctx.memory_mut(|memory| memory.request_focus(self.id));
     }
     pub fn has_focus(&self, ctx: &egui::Context) -> bool {
         ctx.memory(|m| m.has_focus(self.id))
@@ -979,53 +986,59 @@ impl Tools {
             }
             ui.fonts_mut(|fonts| fonts.layout_job(job))
         };
-        let mut cursor = 0;
-        egui::ScrollArea::both()
-            .id_salt("editor-code-scroll")
-            .show(ui, |ui| {
-                ui.horizontal_top(|ui| {
-                    if self.numbers && !self.wrap {
-                        let count = text.bytes().filter(|b| *b == b'\n').count() + 1;
-                        let mut lines = String::new();
-                        for n in 1..=count {
-                            use std::fmt::Write;
-                            let _ = writeln!(lines, "{n:>5}");
-                        }
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(lines)
-                                    .monospace()
-                                    .size(font)
-                                    .color(crate::theme::colors(dark).muted),
-                            )
-                            .extend(),
-                        );
+        let mut cursor = egui::text_edit::TextEditState::load(ui.ctx(), id)
+            .and_then(|state| state.cursor.char_range())
+            .map_or(0, |range| range.primary.index);
+        let viewport = ui.ctx().viewport_id();
+        let mut area = egui::ScrollArea::both().id_salt(("editor-code-scroll", id));
+        if self.scroll_viewport != Some(viewport) {
+            area = area.scroll_offset(self.scroll);
+            self.scroll_viewport = Some(viewport);
+        }
+        let output = area.show(ui, |ui| {
+            ui.horizontal_top(|ui| {
+                if self.numbers && !self.wrap {
+                    let count = text.bytes().filter(|b| *b == b'\n').count() + 1;
+                    let mut lines = String::new();
+                    for n in 1..=count {
+                        use std::fmt::Write;
+                        let _ = writeln!(lines, "{n:>5}");
                     }
-                    let output = egui::TextEdit::multiline(text)
-                        .id(id)
-                        .code_editor()
-                        .font(FontId::monospace(font))
-                        .desired_width(width)
-                        .desired_rows(35)
-                        .layouter(&mut layouter)
-                        .show(ui);
-                    if scroll_to_selection {
-                        if let Some(range) = output.cursor_range {
-                            let rect = output
-                                .galley
-                                .pos_from_cursor(range.primary)
-                                .translate(output.galley_pos.to_vec2());
-                            ui.scroll_to_rect(rect, Some(egui::Align::Center));
-                        }
-                    }
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(lines)
+                                .monospace()
+                                .size(font)
+                                .color(crate::theme::colors(dark).muted),
+                        )
+                        .extend(),
+                    );
+                }
+                let output = egui::TextEdit::multiline(text)
+                    .id(id)
+                    .code_editor()
+                    .font(FontId::monospace(font))
+                    .desired_width(width)
+                    .desired_rows(35)
+                    .layouter(&mut layouter)
+                    .show(ui);
+                if scroll_to_selection {
                     if let Some(range) = output.cursor_range {
-                        cursor = range.primary.index;
-                        let range = range.sorted_cursors();
-                        self.selection =
-                            byte_at(text, range[0].index)..byte_at(text, range[1].index);
+                        let rect = output
+                            .galley
+                            .pos_from_cursor(range.primary)
+                            .translate(output.galley_pos.to_vec2());
+                        ui.scroll_to_rect(rect, Some(egui::Align::Center));
                     }
-                });
+                }
+                if let Some(range) = output.cursor_range {
+                    cursor = range.primary.index;
+                    let range = range.sorted_cursors();
+                    self.selection = byte_at(text, range[0].index)..byte_at(text, range[1].index);
+                }
             });
+        });
+        self.scroll = output.state.offset;
         if self.syntax_pending.is_some() {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(50));
@@ -1038,6 +1051,59 @@ impl Tools {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn document_cursor_and_scroll_survive_switching_tabs_and_viewports() {
+        let runtime = crate::connection::Connections::new().unwrap();
+        let ctx = egui::Context::default();
+        let root = egui::ViewportId::ROOT;
+        let detached = egui::ViewportId::from_hash_of("detached-editor-test");
+        let mut first = Tools::new("first.txt");
+        let mut second = Tools::new("second.txt");
+        let mut first_text = "some text with a cursor\n".repeat(200);
+        let mut second_text = "other text\n".repeat(200);
+
+        let frame = |viewport, tools: &mut Tools, text: &mut String| {
+            let mut raw = egui::RawInput {
+                viewport_id: viewport,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 260.0),
+                )),
+                ..Default::default()
+            };
+            raw.viewports.entry(viewport).or_default();
+            let mut cursor = 0;
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    cursor = tools.code(ui, text, 0, &runtime);
+                });
+            });
+            cursor
+        };
+
+        // Seed the same TextEdit state and saved offset a real interaction leaves behind.
+        let mut state = egui::text_edit::TextEditState::default();
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::one(
+                egui::text::CCursor::new(8),
+            )));
+        state.store(&ctx, first.id);
+        first.scroll.y = 220.0;
+        second.scroll.y = 40.0;
+
+        assert_eq!(frame(root, &mut first, &mut first_text), 8);
+        assert_eq!(first.scroll.y, 220.0);
+        frame(root, &mut second, &mut second_text);
+        assert_eq!(second.scroll.y, 40.0);
+        assert_eq!(frame(root, &mut first, &mut first_text), 8);
+        assert_eq!(first.scroll.y, 220.0);
+        assert_eq!(frame(detached, &mut first, &mut first_text), 8);
+        assert_eq!(first.scroll.y, 220.0);
+        assert_eq!(frame(root, &mut first, &mut first_text), 8);
+        assert_eq!(first.scroll.y, 220.0);
+    }
+
     #[test]
     fn regex_captures_unicode_and_selection_are_safe() {
         let options = SearchOptions {

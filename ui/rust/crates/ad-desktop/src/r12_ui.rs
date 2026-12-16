@@ -85,20 +85,23 @@ impl eframe::App for Smoke {
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
         }
         if self.phase == 2 && self.ticks == 20 {
-            let path = self.directory.join("popup-proof.txt");
-            if let Err(error) = std::fs::write(&path, "R12 editor popup proof\n") {
-                self.error = Some(error.to_string());
-            }
             if let Ok(runtime) = &self.app.connections {
-                self.app.editors.open(
-                    super::editor::OpenFile {
-                        location: super::editor::Location::Local(path),
-                        force_text: true,
-                        action: Default::default(),
-                    },
-                    runtime,
-                    ctx,
-                );
+                for name in ["popup-proof.txt", "second-popup-proof.txt"] {
+                    let path = self.directory.join(name);
+                    if let Err(error) = std::fs::write(&path, "R12 editor popup proof\n") {
+                        self.error = Some(error.to_string());
+                        return;
+                    }
+                    self.app.editors.open(
+                        super::editor::OpenFile {
+                            location: super::editor::Location::Local(path),
+                            force_text: true,
+                            action: Default::default(),
+                        },
+                        runtime,
+                        ctx,
+                    );
+                }
                 self.phase = 3;
                 self.ticks = 0;
             } else {

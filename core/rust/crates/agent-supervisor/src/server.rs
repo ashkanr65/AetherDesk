@@ -1155,86 +1155,12 @@ fn validate_session_directory(path: &Path) -> Result<(), AgentServerError> {
 }
 
 async fn remove_tree_if_present(path: &Path) -> Result<(), AgentServerError> {
-    #[cfg(target_os = "linux")]
-    release_session_gvfs(path).await?;
+    crate::session_cleanup::release_session_mounts(path).await?;
     match tokio::fs::remove_dir_all(path).await {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
     }
-}
-
-// GVFS may leave a disconnected FUSE mount after its private desktop bus exits.
-// Unmount only the exact mount inside this session, before traversing its files.
-// Never disable GVFS in a running desktop or touch another session's mounts.
-#[cfg(target_os = "linux")]
-async fn release_session_gvfs(session: &Path) -> Result<(), AgentServerError> {
-    let session = match tokio::fs::canonicalize(session).await {
-        Ok(path) => path,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
-    let target = session.join("runtime/gvfs");
-    let mounts = tokio::fs::read_to_string("/proc/self/mountinfo").await?;
-    if !is_session_gvfs_mount(&mounts, &target) {
-        return Ok(());
-    }
-    let mut last_error = None;
-    for program in ["/usr/bin/fusermount3", "/usr/bin/fusermount"] {
-        let mut command = tokio::process::Command::new(program);
-        command
-            .args(["-u", "-z", "--"])
-            .arg(&target)
-            .kill_on_drop(true);
-        match timeout(Duration::from_secs(3), command.output()).await {
-            Ok(Ok(output)) if output.status.success() => return Ok(()),
-            Ok(Err(error)) => last_error = Some(error),
-            _ => last_error = Some(std::io::Error::other("Session GVFS unmount failed")),
-        }
-    }
-    Err(last_error.unwrap().into())
-}
-
-#[cfg(target_os = "linux")]
-fn is_session_gvfs_mount(mountinfo: &str, target: &Path) -> bool {
-    mountinfo.lines().any(|line| {
-        let Some((details, filesystem)) = line.split_once(" - ") else {
-            return false;
-        };
-        if filesystem.split_whitespace().next() != Some("fuse.gvfsd-fuse") {
-            return false;
-        }
-        let Some(encoded) = details.split_whitespace().nth(4) else {
-            return false;
-        };
-        // Kernel mountinfo encodes whitespace and backslashes with octal escapes.
-        let decoded = encoded
-            .replace("\\040", " ")
-            .replace("\\011", "\t")
-            .replace("\\012", "\n")
-            .replace("\\134", "\\");
-        Path::new(&decoded) == target
-    })
-}
-
-#[cfg(all(test, target_os = "linux"))]
-#[test]
-fn gvfs_cleanup_matches_only_the_owned_session_mount() {
-    let target = Path::new("/tmp/owned session/runtime/gvfs");
-    let line = "100 12 0:3 / /tmp/owned\\040session/runtime/gvfs rw - fuse.gvfsd-fuse gvfsd-fuse rw,user_id=1000";
-    assert!(is_session_gvfs_mount(line, target));
-    assert!(!is_session_gvfs_mount(
-        line,
-        Path::new("/tmp/other/runtime/gvfs")
-    ));
-    assert!(!is_session_gvfs_mount(
-        &line.replace("fuse.gvfsd-fuse", "ext4"),
-        target
-    ));
-    assert!(!is_session_gvfs_mount(
-        &line.replace("runtime/gvfs", "runtime/gvfs/child"),
-        target
-    ));
 }
 
 #[derive(Debug, Error)]

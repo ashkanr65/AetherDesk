@@ -2,6 +2,8 @@
 
 See [the current release notes](../RELEASE-NOTES.md) for the latest version.
 
+## AetherDesk 0.1.3 - build 16
+
 ## AetherDesk 0.1.3 - build 15
 
 - Fix missed clicks and drag releases when switching windows in Remote Applications. Host dialogs open in their own views, and opening another view keeps the pointer in place.

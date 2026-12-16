@@ -25,7 +25,7 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|value| format!("{value:02x}")).collect()
 }
 
-fn parse(text: &str) -> Option<AgentServerEndpoint> {
+pub(crate) fn parse(text: &str) -> Option<AgentServerEndpoint> {
     let mut fields = text.split_ascii_whitespace();
     if fields.next()? != PREFIX {
         return None;
@@ -207,7 +207,7 @@ async fn connect(endpoint: &AgentServerEndpoint) -> Result<ArppSession, Error> {
     ))))
 }
 
-fn reaped_pid(record: &str) -> Option<u32> {
+pub(crate) fn reaped_pid(record: &str) -> Option<u32> {
     let fields: Vec<_> = record.split_ascii_whitespace().collect();
     if fields.len() != 5 || fields[0] != "AETHERDESK_AGENT_EXIT_V1" {
         return None;

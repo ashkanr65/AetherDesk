@@ -1,5 +1,5 @@
 use std::ffi::OsString;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -95,14 +95,8 @@ async fn launch(
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Keep the lock outside the removable session directory. Concurrent tabs
     // must never start competing brokers or race a confirmed-failed cleanup.
-    let lock = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .custom_flags(libc::O_NOFOLLOW)
-        .mode(0o600)
-        .open(session_directory.with_file_name(format!(".{}.launch-lock", options.session_id)))?;
+    let lock =
+        agent_supervisor::session_cleanup::launch_lock(&session_directory, options.session_id)?;
     let lock_deadline = Instant::now() + Duration::from_secs(25);
     loop {
         match lock.try_lock() {
@@ -251,7 +245,14 @@ async fn serve(
     })
     .await?;
     // The broker publishes its endpoint only after the desktop has started.
-    server.run().await?;
+    let sessions = session_directory
+        .parent()
+        .ok_or("Missing sessions directory")?
+        .to_owned();
+    let maintenance = tokio::spawn(agent_supervisor::session_cleanup::maintain(sessions));
+    let result = server.run().await;
+    maintenance.abort();
+    result?;
     Ok(())
 }
 

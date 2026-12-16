@@ -1,4 +1,7 @@
-//! Native document windows and pinned remote working copies.
+//! Native editor tabs and pinned remote working copies.
+
+#[path = "editor_tabs.rs"]
+mod tabs;
 use ad_desktop_model::files::{safe_local_name, TextFile, MAX_EDITABLE_BYTES};
 use ad_ssh::{FileProgress, RemoteFileMetadata, RemoteFileRequest, SshSession};
 use eframe::egui;
@@ -66,6 +69,8 @@ struct Document {
     metadata: Option<RemoteFileMetadata>,
     directory: Option<tempfile::TempDir>,
     path: Option<PathBuf>,
+    detached: bool,
+    detach_at: Option<egui::Pos2>,
     receiver: mpsc::Receiver<Reply>,
     sender: mpsc::Sender<Reply>,
     busy: bool,
@@ -90,6 +95,11 @@ struct Document {
 #[derive(Default)]
 pub struct Editors {
     documents: Vec<Document>,
+    active: Option<uuid::Uuid>,
+    workspace_drawn: Option<uuid::Uuid>,
+    workspace_visible: bool,
+    workspace_close: Option<Vec<uuid::Uuid>>,
+    close_from_app: bool,
     comparisons: Vec<crate::comparison::Comparison>,
     pub recovery_open: bool,
     review: Option<WorkspaceReview>,
@@ -366,7 +376,8 @@ impl Editors {
     pub fn update_ready(&self) -> bool {
         self.documents
             .iter()
-            .all(|d| !d.busy && !d.backup_pending && !d.dirty())
+            .filter(|d| !d.closed)
+            .all(|d| !d.needs_close_confirmation())
     }
     pub(crate) fn diagnostic_window(&self) -> Option<(egui::ViewportId, bool)> {
         self.documents
@@ -374,7 +385,7 @@ impl Editors {
             .find(|document| !document.closed)
             .map(|document| {
                 (
-                    egui::ViewportId::from_hash_of(document.id),
+                    document.viewport(),
                     document.file.is_some() && !document.busy,
                 )
             })
@@ -468,10 +479,12 @@ impl Editors {
                     existing.launch_default(runtime, ctx);
                 }
             }
-            ctx.send_viewport_cmd_to(
-                egui::ViewportId::from_hash_of(existing.id),
-                egui::ViewportCommand::Focus,
-            );
+            if !existing.detached {
+                self.active = Some(existing.id);
+                self.workspace_visible = true;
+                self.workspace_close = None;
+            }
+            ctx.send_viewport_cmd_to(existing.viewport(), egui::ViewportCommand::Focus);
             return;
         }
         let title = match &file.location {
@@ -510,6 +523,8 @@ impl Editors {
             metadata: None,
             directory: None,
             path: None,
+            detached: false,
+            detach_at: None,
             receiver,
             sender,
             busy: true,
@@ -531,6 +546,10 @@ impl Editors {
             recovered_dirty: false,
             save_after_backup: false,
         });
+        self.active = Some(id);
+        self.workspace_visible = true;
+        self.workspace_close = None;
+        ctx.send_viewport_cmd_to(workspace_viewport(), egui::ViewportCommand::Focus);
     }
     fn language_action(
         &mut self,
@@ -820,16 +839,128 @@ impl Editors {
             self.review = Some(review)
         }
     }
-    pub fn can_close(&mut self) -> bool {
-        let mut ready = true;
-        for document in &mut self.documents {
-            if document.busy || document.backup_pending || document.dirty() {
-                document.closing = true;
-                ready = false;
+    fn workspace_candidate(&self) -> Option<uuid::Uuid> {
+        let discarded = self.workspace_close.as_ref()?;
+        self.documents
+            .iter()
+            .find(|document| {
+                !document.detached
+                    && !document.closed
+                    && (document.busy
+                        || document.backup_pending
+                        || (!discarded.contains(&document.id) && document.dirty()))
+            })
+            .map(|document| document.id)
+    }
+
+    fn finish_workspace_close(&mut self) {
+        let Some(discarded) = self.workspace_close.take() else {
+            return;
+        };
+        for document in self
+            .documents
+            .iter_mut()
+            .filter(|d| !d.detached && !d.closed)
+        {
+            if discarded.contains(&document.id) {
+                document.discard();
+            } else {
+                document.closed = true;
             }
+        }
+        self.workspace_visible = false;
+        self.active = None;
+    }
+
+    fn attached_active(&mut self) -> Option<uuid::Uuid> {
+        let index = self
+            .active
+            .and_then(|id| self.documents.iter().position(|d| d.id == id))
+            .unwrap_or(0);
+        let available = |document: &&Document| !document.detached && !document.closed;
+        self.active = self.documents[index..]
+            .iter()
+            .find(available)
+            .or_else(|| self.documents[..index].iter().rev().find(available))
+            .map(|document| document.id);
+        self.active
+    }
+
+    fn dock_tab(&mut self, id: uuid::Uuid, before: Option<uuid::Uuid>) {
+        if let Some(index) = self.documents.iter().position(|d| d.id == id && !d.closed) {
+            let mut document = self.documents.remove(index);
+            document.detached = false;
+            document.detach_at = None;
+            let position = before
+                .and_then(|next| self.documents.iter().position(|d| d.id == next))
+                .unwrap_or(self.documents.len());
+            self.documents.insert(position, document);
+            self.active = Some(id);
+            self.workspace_visible = true;
+        }
+    }
+
+    fn apply_tab_action(
+        &mut self,
+        action: tabs::Action,
+        strip: Option<&tabs::Strip>,
+        ctx: &egui::Context,
+    ) {
+        match action {
+            tabs::Action::Select(id) => {
+                if self
+                    .documents
+                    .iter()
+                    .any(|d| d.id == id && !d.detached && !d.closed)
+                {
+                    self.active = Some(id);
+                }
+            }
+            tabs::Action::Close(id) => {
+                if let Some(document) = self
+                    .documents
+                    .iter_mut()
+                    .find(|d| d.id == id && !d.detached && !d.closed)
+                {
+                    self.active = Some(id);
+                    document.request_close();
+                }
+            }
+            tabs::Action::Dock(id) => {
+                if self.workspace_close.is_none() {
+                    self.dock_tab(id, None);
+                    ctx.send_viewport_cmd_to(workspace_viewport(), egui::ViewportCommand::Focus);
+                }
+            }
+            tabs::Action::Drop(drop) => match drop.destination(strip) {
+                Some(tabs::Destination::TabBar { before }) if self.workspace_close.is_none() => {
+                    self.dock_tab(drop.id, before);
+                    ctx.send_viewport_cmd_to(workspace_viewport(), egui::ViewportCommand::Focus);
+                }
+                Some(tabs::Destination::NewWindow(position)) if self.workspace_close.is_none() => {
+                    if let Some(document) = self
+                        .documents
+                        .iter_mut()
+                        .find(|d| d.id == drop.id && !d.detached && !d.closed)
+                    {
+                        document.detached = true;
+                        document.detach_at = Some(position);
+                    }
+                }
+                _ => {}
+            },
+        }
+        ctx.request_repaint();
+    }
+
+    pub fn can_close(&mut self) -> bool {
+        let ready = self.update_ready();
+        if !ready {
+            self.close_from_app = true;
         }
         ready
     }
+
     pub fn ui(
         &mut self,
         ctx: &egui::Context,
@@ -837,94 +968,185 @@ impl Editors {
         sessions: &[Arc<SshSession>],
     ) {
         self.review_ui(ctx, runtime);
-        let mut actions = Vec::new();
-        let mut diffs = Vec::new();
-        let windows = self
-            .documents
-            .iter()
-            .filter(|d| !d.closed)
-            .map(|d| (d.id, d.title.clone()))
-            .collect::<Vec<_>>();
         self.comparisons.retain_mut(|comparison| comparison.ui(ctx));
-        for document in &mut self.documents {
+        for document in self.documents.iter_mut().filter(|d| !d.closed) {
             document.poll();
-            document.backup(runtime, ctx);
-            if document.closed {
-                continue;
+            if !document.closed {
+                if document.closing && !document.needs_close_confirmation() {
+                    document.closed = true;
+                } else {
+                    document.backup(runtime, ctx);
+                }
             }
+        }
+        if std::mem::take(&mut self.close_from_app) {
+            if self
+                .documents
+                .iter()
+                .any(|d| !d.detached && !d.closed && d.needs_close_confirmation())
+            {
+                self.workspace_close.get_or_insert_with(Vec::new);
+                ctx.send_viewport_cmd_to(workspace_viewport(), egui::ViewportCommand::Focus);
+            }
+            for document in self
+                .documents
+                .iter_mut()
+                .filter(|d| d.detached && !d.closed && d.needs_close_confirmation())
+            {
+                document.closing = true;
+            }
+        }
+
+        let candidate = self.workspace_candidate();
+        if self.workspace_close.is_some() && candidate.is_none() {
+            self.finish_workspace_close();
+        }
+        if self.documents.iter().all(|d| d.closed) {
+            self.workspace_visible = false;
+        }
+
+        let mut tab_actions = Vec::new();
+        let mut diffs = Vec::new();
+        let mut strip = None;
+        if self.workspace_visible {
+            let single_close = self
+                .documents
+                .iter()
+                .find(|d| !d.detached && !d.closed && d.closing)
+                .map(|d| d.id);
+            let active = candidate
+                .or(single_close)
+                .or_else(|| self.attached_active());
+            let reveal = self.workspace_drawn != active;
+            self.workspace_drawn = active;
+            let id = workspace_viewport();
+            let builder =
+                crate::app_layout::builder(ctx, id, "AetherDesk Editor", egui::vec2(1000.0, 720.0));
+            ctx.show_viewport_immediate(id, builder, |ctx, _| {
+                crate::app_layout::update(ctx, "editor");
+                if ctx.input(|i| i.viewport().close_requested()) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    if self.workspace_close.is_none() {
+                        self.workspace_close = Some(Vec::new());
+                        for document in self.documents.iter_mut().filter(|d| !d.detached) {
+                            document.closing = false;
+                        }
+                    }
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                }
+
+                let tab_headers = self
+                    .documents
+                    .iter()
+                    .filter(|d| !d.detached && !d.closed)
+                    .map(Document::tab)
+                    .collect::<Vec<_>>();
+                let (bounds, action) = tabs::show(
+                    ctx,
+                    &tab_headers,
+                    active,
+                    true,
+                    self.workspace_close.is_none() && single_close.is_none(),
+                    reveal,
+                );
+                strip = bounds;
+                tab_actions.extend(action);
+
+                if let Some(document) =
+                    active.and_then(|id| self.documents.iter_mut().find(|d| d.id == id))
+                {
+                    if reveal && candidate.is_none() && !document.closing {
+                        document.tools.focus(ctx);
+                    }
+                    let mut save = document_ui(document, ctx, runtime, sessions, &mut diffs);
+                    if candidate == Some(document.id) || document.closing {
+                        match close_dialog(document, ctx) {
+                            Some(CloseAction::Save) => save = true,
+                            Some(CloseAction::Discard) => {
+                                if let Some(discarded) = &mut self.workspace_close {
+                                    discarded.push(document.id);
+                                } else {
+                                    document.discard();
+                                }
+                                ctx.request_repaint_of(egui::ViewportId::ROOT);
+                            }
+                            Some(CloseAction::Cancel) => {
+                                document.closing = false;
+                                self.workspace_close = None;
+                                ctx.request_repaint_of(egui::ViewportId::ROOT);
+                            }
+                            None => {}
+                        }
+                    }
+                    if save && !document.busy {
+                        document.save(runtime, ctx);
+                    }
+                }
+            });
+        } else {
+            self.workspace_drawn = None;
+        }
+
+        for document in self
+            .documents
+            .iter_mut()
+            .filter(|d| d.detached && !d.closed)
+        {
+            let id = document.viewport();
             let title = format!(
                 "{}{} · AetherDesk Editor",
                 if document.dirty() { "● " } else { "" },
                 document.title
             );
-            let id = egui::ViewportId::from_hash_of(document.id);
-            ctx.show_viewport_immediate(id,crate::app_layout::builder(ctx,id,title,egui::vec2(1000.0,720.0)),|ctx,_|{
-                crate::app_layout::update(ctx,"editor");
-                if ctx.input(|i|i.viewport().close_requested()) {
-                    if !document.request_close(){ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);}else{return;}
-                }
-                let mut save_now=false;
-                let controls_height=(ctx.content_rect().height()*0.4).max(1.0);
-                egui::TopBottomPanel::top("editor-actions").max_height(controls_height).show(ctx,|ui| {
-                    egui::ScrollArea::vertical().id_salt(("editor-controls-scroll",document.id)).max_height(controls_height).auto_shrink([false,true]).show(ui,|ui| {
-                    ui.horizontal_wrapped(|ui|{for (id,title) in &windows{if ui.selectable_label(*id==document.id,title.rsplit(['/', '\\']).next().unwrap_or(title)).clicked(){ctx.send_viewport_cmd_to(egui::ViewportId::from_hash_of(*id),egui::ViewportCommand::Focus);}}});
-                    ui.horizontal_wrapped(|ui| {
-                        if let Location::Remote { session, .. } = &document.location {
-                            if session.is_closed() {
-                                let candidate = sessions.iter().find(|candidate| !candidate.is_closed() && crate::working_copies::identity(candidate) == crate::working_copies::identity(session)).cloned();
-                                let can_reconnect = candidate.is_some() && !document.busy && document.metadata.is_some();
-                                if ui.add_enabled(can_reconnect, egui::Button::new("Reconnect file")).on_hover_text("Verify this file on a connected session with the same host key and account. Your edits stay intact; saving is a separate action.").clicked() {
-                                    if let Some(candidate) = candidate.clone() { document.reconnect(candidate, runtime, ctx); }
-                                }
-                                if candidate.is_none() { ui.label("Reconnect the original host/account in a connection tab to save this file."); }
-                            }
-                        }
-                        if !document.external && document.file.is_some() && ui.button("Compare with saved").clicked(){if let Some(saved)=TextFile::decode(&document.saved){diffs.push(crate::comparison::Comparison::text(document.title.clone()+" · Saved ↔ Editor",saved.text,document.text.clone(),runtime,ctx));}}
-                        save_now=ui.add_enabled(!document.busy&&((!document.external&&document.file.is_some())||(document.external&&matches!(document.location,Location::Remote{..}))),egui::Button::new(if document.external {if matches!(document.location,Location::Remote{..}){"Upload saved working copy"}else{"Save in local application"}}else{"Save"})).clicked();
-                        if ui.button("Find / replace").clicked(){document.tools.find=!document.tools.find;}
-                        if ui.button("Language service").clicked(){document.language.toggle();}
-                        if ui.add_enabled(document.path.is_some()&&!document.busy&&!document.backup_pending&&!document.dirty(),egui::Button::new("Open with default program")).clicked(){document.launch_default(runtime,ctx);}
-                        if document.busy{ui.spinner();ui.label("Working…");}
-                        if ui.add_enabled(document.path.is_some()&&!document.busy&&!document.backup_pending&&!document.dirty(),egui::Button::new("Open with…")).clicked(){document.choose_program(runtime,ctx);}
-                        if document.external_changed&&!document.external {
-                            ui.label("The working file changed externally; your editor text has been preserved.");
-                            if ui.button("Reload working file (discard editor text)").clicked(){if let Some(path)=document.path.clone(){let tx=document.sender.clone();document.busy=true;runtime.spawn(async move{let result=async{if tokio::fs::metadata(&path).await.map_err(|e|e.to_string())?.len()>MAX_EDITABLE_BYTES as u64{return Err("File exceeds the editor limit".into());}tokio::fs::read(path).await.map_err(|e|e.to_string())}.await;let _=tx.send(Reply::Reloaded(result)).await;});}}
-                        }
-                    });
-                    if !document.external && document.file.is_some() {
-                        let before=document.tools.revision();
-                        document.tools.toolbar(ui,&mut document.text);
-                        document.tools.search_ui(ui,&mut document.text,document.language.revision());
-                        if before!=document.tools.revision() {document.language.changed();document.backup_dirty=true;}
+            let builder = crate::app_layout::builder(ctx, id, title, egui::vec2(900.0, 650.0));
+            ctx.show_viewport_immediate(id, builder, |ctx, _| {
+                crate::app_layout::update(ctx, "editor");
+                if let Some(position) = document.detach_at {
+                    if tabs::place_new_window(ctx, position) {
+                        document.detach_at = None;
+                        document.tools.focus(ctx);
+                    } else {
+                        ctx.request_repaint();
                     }
-                    if let Some(error)=&document.error {ui.colored_label(egui::Color32::LIGHT_RED,error);}
-                    });
-                });
-                if !document.external {
-                    let remote=match (&document.location,&document.metadata){(Location::Remote{session,..},Some(metadata))=>Some((session.clone(),metadata.canonical_path.clone())),_=>None};
-                    egui::TopBottomPanel::bottom("editor-language").max_height((ctx.content_rect().height()*0.25).max(1.0)).show(ctx,|ui|{egui::ScrollArea::vertical().id_salt(("editor-language-scroll",document.id)).max_height((ctx.content_rect().height()*0.25).max(1.0)).auto_shrink([false,true]).show(ui,|ui|{let previous=document.language.revision();let focused=document.tools.has_focus(ctx);document.language.ui(ui,runtime,remote,document.path.clone(),&mut document.text,document.cursor,document.tools.width,document.tools.tabs,focused);if previous!=document.language.revision(){document.backup_dirty=true;document.tools.observe(&document.text);}});});
                 }
-                egui::CentralPanel::default().show(ctx,|ui| {
-                    if document.external {ui.label(if matches!(document.location,Location::Remote{..}){"Editing with a Windows application. Save there, then upload the working copy here to update the server file."}else{"Editing the local file with a Windows application. Save changes in that application."});if let Some(path)=&document.path{ui.add(egui::Label::new(path.display().to_string()).selectable(true));}ctx.request_repaint_after(std::time::Duration::from_secs(1));}
-                    else if document.file.is_some(){let before=document.tools.revision();document.cursor=document.tools.code(ui,&mut document.text,document.language.revision(),runtime);if before!=document.tools.revision(){document.language.changed();document.backup_dirty=true;}}
-                    else if !document.busy {ui.label("This file is not editable as text. Use your local program to open its working copy.");}
-                });
-                if ctx.input_mut(|i|i.consume_key(egui::Modifiers::CTRL,egui::Key::S)){save_now=true;}
+                if ctx.input(|i| i.viewport().close_requested()) {
+                    if document.request_close() {
+                        return;
+                    }
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                }
+                let (_, action) = tabs::show(
+                    ctx,
+                    &[document.tab()],
+                    Some(document.id),
+                    false,
+                    !document.closing,
+                    false,
+                );
+                tab_actions.extend(action);
+                let mut save = document_ui(document, ctx, runtime, sessions, &mut diffs);
                 if document.closing {
-                    egui::Window::new("Unsaved changes").collapsible(false).resizable(false).show(ctx,|ui| {
-                        let enter = crate::dialog::primary(ui);
-                        ui.label("Save changes before closing this editor?");
-                        ui.horizontal(|ui|{
-                            let response=ui.add_enabled(!document.busy,egui::Button::new("Save")); crate::dialog::focus_on_open(ui,&response);
-                            if response.clicked() || (enter && !document.busy){save_now=true;}
-                            if ui.add_enabled(!document.busy&&!document.backup_pending,egui::Button::new("Discard")).clicked(){if !document.external{if let Some(record)=&document.recovery{if let Ok(path)=record.path(){let _=std::fs::remove_file(path.parent().unwrap().join(".draft"));}}}document.closed=true;}
-                            if ui.button("Cancel").clicked(){document.closing=false;}
-                        });
-                    });
+                    match close_dialog(document, ctx) {
+                        Some(CloseAction::Save) => save = true,
+                        Some(CloseAction::Discard) => document.discard(),
+                        Some(CloseAction::Cancel) => document.closing = false,
+                        None => {}
+                    }
                 }
-                if save_now&&!document.busy {document.save(runtime,ctx);}
-                if document.closed {ctx.send_viewport_cmd(egui::ViewportCommand::Close);}
+                if save && !document.busy {
+                    document.save(runtime, ctx);
+                }
+                if document.closed {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
             });
+        }
+
+        for action in tab_actions {
+            self.apply_tab_action(action, strip.as_ref(), ctx);
+        }
+        let mut actions = Vec::new();
+        for document in self.documents.iter_mut().filter(|d| !d.closed) {
             while let Some(action) = document.language.take_action() {
                 actions.push((document.id, action));
             }
@@ -954,9 +1176,146 @@ impl Editors {
                 self.navigation = None;
             }
         }
+        self.attached_active();
         self.documents.retain(|d| !d.closed);
     }
 }
+
+fn workspace_viewport() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of("editor-workspace")
+}
+
+enum CloseAction {
+    Save,
+    Discard,
+    Cancel,
+}
+
+fn close_dialog(document: &Document, ctx: &egui::Context) -> Option<CloseAction> {
+    let modal =
+        egui::Modal::new(egui::Id::new(("close-editor-tab", document.id))).show(ctx, |ui| {
+            ui.set_max_width(crate::app_layout::dialog_size(ctx, egui::vec2(400.0, 250.0)).x);
+            ui.heading("Close file");
+            ui.label(&document.title);
+            if document.busy || document.backup_pending {
+                ui.label("Waiting for the file operation to finish…");
+            } else {
+                ui.label("Save changes before closing this file?");
+            }
+            if let Some(error) = &document.error {
+                ui.colored_label(egui::Color32::LIGHT_RED, error);
+            }
+            let mut decision = None;
+            ui.horizontal_wrapped(|ui| {
+                let enabled = !document.busy && !document.backup_pending;
+                let save = ui.add_enabled(enabled, egui::Button::new("Save"));
+                crate::dialog::focus_on_open(ui, &save);
+                if save.clicked() || (enabled && crate::dialog::primary(ui)) {
+                    decision = Some(CloseAction::Save);
+                } else if ui
+                    .add_enabled(enabled, egui::Button::new("Discard"))
+                    .clicked()
+                {
+                    decision = Some(CloseAction::Discard);
+                } else if ui.button("Cancel").clicked() {
+                    decision = Some(CloseAction::Cancel);
+                }
+            });
+            decision
+        });
+    let cancel = modal.should_close().then_some(CloseAction::Cancel);
+    modal.inner.or(cancel)
+}
+
+fn document_ui(
+    document: &mut Document,
+    ctx: &egui::Context,
+    runtime: &crate::connection::Connections,
+    sessions: &[Arc<SshSession>],
+    diffs: &mut Vec<crate::comparison::Comparison>,
+) -> bool {
+    let mut save_now = false;
+    let controls_height = (ctx.content_rect().height() * 0.4).max(1.0);
+    egui::TopBottomPanel::top(egui::Id::new(("editor-actions", document.id))).max_height(controls_height).show(ctx,|ui| {
+        egui::ScrollArea::vertical().id_salt(("editor-controls-scroll",document.id)).max_height(controls_height).auto_shrink([false,true]).show(ui,|ui| {
+        ui.horizontal_wrapped(|ui| {
+            if let Location::Remote { session, .. } = &document.location {
+                if session.is_closed() {
+                    let candidate = sessions.iter().find(|candidate| !candidate.is_closed() && crate::working_copies::identity(candidate) == crate::working_copies::identity(session)).cloned();
+                    let can_reconnect = candidate.is_some() && !document.busy && document.metadata.is_some();
+                    if ui.add_enabled(can_reconnect, egui::Button::new("Reconnect file")).on_hover_text("Verify this file on a connected session with the same host key and account. Your edits stay intact; saving is a separate action.").clicked() {
+                        if let Some(candidate) = candidate.clone() { document.reconnect(candidate, runtime, ctx); }
+                    }
+                    if candidate.is_none() { ui.label("Reconnect the original host/account in a connection tab to save this file."); }
+                }
+            }
+            if !document.external && document.file.is_some() && ui.button("Compare with saved").clicked(){if let Some(saved)=TextFile::decode(&document.saved){diffs.push(crate::comparison::Comparison::text(document.title.clone()+" · Saved ↔ Editor",saved.text,document.text.clone(),runtime,ctx));}}
+            save_now=ui.add_enabled(!document.busy&&((!document.external&&document.file.is_some())||(document.external&&matches!(document.location,Location::Remote{..}))),egui::Button::new(if document.external {if matches!(document.location,Location::Remote{..}){"Upload saved working copy"}else{"Save in local application"}}else{"Save"})).clicked();
+            if ui.button("Find / replace").clicked(){document.tools.find=!document.tools.find;}
+            if ui.button("Language service").clicked(){document.language.toggle();}
+            if ui.add_enabled(document.path.is_some()&&!document.busy&&!document.backup_pending&&!document.dirty(),egui::Button::new("Open with default program")).clicked(){document.launch_default(runtime,ctx);}
+            if document.busy{ui.spinner();ui.label("Working…");}
+            if ui.add_enabled(document.path.is_some()&&!document.busy&&!document.backup_pending&&!document.dirty(),egui::Button::new("Open with…")).clicked(){document.choose_program(runtime,ctx);}
+            if document.external_changed&&!document.external {
+                ui.label("The working file changed externally; your editor text has been preserved.");
+                if ui.button("Reload working file (discard editor text)").clicked(){if let Some(path)=document.path.clone(){let tx=document.sender.clone();document.busy=true;runtime.spawn(async move{let result=async{if tokio::fs::metadata(&path).await.map_err(|e|e.to_string())?.len()>MAX_EDITABLE_BYTES as u64{return Err("File exceeds the editor limit".into());}tokio::fs::read(path).await.map_err(|e|e.to_string())}.await;let _=tx.send(Reply::Reloaded(result)).await;});}}
+            }
+        });
+        if !document.external && document.file.is_some() {
+            let before=document.tools.revision();
+            document.tools.toolbar(ui,&mut document.text);
+            document.tools.search_ui(ui,&mut document.text,document.language.revision());
+            if before!=document.tools.revision() {document.language.changed();document.backup_dirty=true;}
+        }
+        if let Some(error)=&document.error {ui.colored_label(egui::Color32::LIGHT_RED,error);}
+        });
+    });
+    if !document.external {
+        let remote = match (&document.location, &document.metadata) {
+            (Location::Remote { session, .. }, Some(metadata)) => {
+                Some((session.clone(), metadata.canonical_path.clone()))
+            }
+            _ => None,
+        };
+        egui::TopBottomPanel::bottom(egui::Id::new(("editor-language", document.id)))
+            .max_height((ctx.content_rect().height() * 0.25).max(1.0))
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt(("editor-language-scroll", document.id))
+                    .max_height((ctx.content_rect().height() * 0.25).max(1.0))
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        let previous = document.language.revision();
+                        let focused = document.tools.has_focus(ctx);
+                        document.language.ui(
+                            ui,
+                            runtime,
+                            remote,
+                            document.path.clone(),
+                            &mut document.text,
+                            document.cursor,
+                            document.tools.width,
+                            document.tools.tabs,
+                            focused,
+                        );
+                        if previous != document.language.revision() {
+                            document.backup_dirty = true;
+                            document.tools.observe(&document.text);
+                        }
+                    });
+            });
+    }
+    egui::CentralPanel::default().show(ctx,|ui| { ui.push_id(document.id, |ui| {
+        if document.external {ui.label(if matches!(document.location,Location::Remote{..}){"Editing with a Windows application. Save there, then upload the working copy here to update the server file."}else{"Editing the local file with a Windows application. Save changes in that application."});if let Some(path)=&document.path{ui.add(egui::Label::new(path.display().to_string()).selectable(true));}ctx.request_repaint_after(std::time::Duration::from_secs(1));}
+        else if document.file.is_some(){let before=document.tools.revision();document.cursor=document.tools.code(ui,&mut document.text,document.language.revision(),runtime);if before!=document.tools.revision(){document.language.changed();document.backup_dirty=true;}}
+        else if !document.busy {ui.label("This file is not editable as text. Use your local program to open its working copy.");}
+    }); });
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::S)) {
+        save_now = true;
+    }
+    save_now
+}
+
 fn validate_reconnected_file(
     expected: &RemoteFileMetadata,
     current: &RemoteFileMetadata,
@@ -1012,8 +1371,39 @@ impl Document {
             ctx.request_repaint();
         });
     }
+    fn viewport(&self) -> egui::ViewportId {
+        if self.detached {
+            egui::ViewportId::from_hash_of(self.id)
+        } else {
+            workspace_viewport()
+        }
+    }
+
+    fn tab(&self) -> tabs::Tab<'_> {
+        tabs::Tab {
+            id: self.id,
+            title: &self.title,
+            dirty: self.dirty(),
+        }
+    }
+
+    fn needs_close_confirmation(&self) -> bool {
+        self.busy || self.backup_pending || self.dirty()
+    }
+
+    fn discard(&mut self) {
+        if !self.external {
+            if let Some(record) = &self.recovery {
+                if let Ok(path) = record.path() {
+                    let _ = std::fs::remove_file(path.parent().unwrap().join(".draft"));
+                }
+            }
+        }
+        self.closed = true;
+    }
+
     fn request_close(&mut self) -> bool {
-        if self.busy || self.backup_pending || self.dirty() {
+        if self.needs_close_confirmation() {
             self.closing = true;
             false
         } else {
@@ -1584,6 +1974,73 @@ mod tests {
             assert_eq!(std::fs::read(&path).unwrap(), b"saved");
         });
     }
+    #[test]
+    fn shared_editor_moves_documents_and_checks_every_attached_tab_on_close() {
+        let directory = tempfile::tempdir().unwrap();
+        crate::storage::with_test_root(directory.path(), || {
+            let runtime = crate::connection::Connections::new().unwrap();
+            let ctx = egui::Context::default();
+            let mut editors = Editors::default();
+            for name in ["first.txt", "second.txt", "third.txt"] {
+                let path = directory.path().join(name);
+                std::fs::write(&path, b"saved").unwrap();
+                editors.open(
+                    OpenFile {
+                        location: Location::Local(path),
+                        force_text: true,
+                        action: OpenAction::Default,
+                    },
+                    &runtime,
+                    &ctx,
+                );
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while editors.documents.iter().any(|d| d.busy) {
+                for document in &mut editors.documents {
+                    document.poll();
+                }
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let ids = editors.documents.iter().map(|d| d.id).collect::<Vec<_>>();
+            let [first, second, third] = [ids[0], ids[1], ids[2]];
+            assert!(editors
+                .documents
+                .iter()
+                .all(|d| d.viewport() == workspace_viewport()));
+            assert_eq!(editors.attached_active(), Some(third));
+
+            editors.documents[1].text.push_str(" — unsaved");
+            editors.documents[1].cursor = 5;
+            editors.documents[1].detached = true;
+            assert_ne!(editors.documents[1].viewport(), workspace_viewport());
+            editors.dock_tab(second, Some(first));
+            assert_eq!(editors.documents[0].id, second);
+            assert_eq!(editors.documents[0].text, "saved — unsaved");
+            assert_eq!(editors.documents[0].cursor, 5);
+            assert!(!editors.documents[0].detached);
+            assert_eq!(editors.attached_active(), Some(second));
+
+            editors.documents[1].text.push('!');
+            editors.documents[2].detached = true;
+            editors.documents[2].text.push('?');
+            editors.workspace_close = Some(Vec::new());
+            assert_eq!(editors.workspace_candidate(), Some(second));
+            editors.workspace_close.as_mut().unwrap().push(second);
+            assert_eq!(editors.workspace_candidate(), Some(first));
+            assert!(editors.documents.iter().all(|d| !d.closed));
+            editors.workspace_close = None;
+            assert!(editors.documents.iter().all(|d| d.dirty() && !d.closed));
+
+            editors.workspace_close = Some(vec![second, first]);
+            assert_eq!(editors.workspace_candidate(), None);
+            editors.finish_workspace_close();
+            assert!(editors.documents[..2].iter().all(|d| d.closed));
+            assert!(!editors.documents[2].closed);
+            assert_eq!(editors.documents[2].text, "saved?");
+        });
+    }
+
     #[test]
     fn local_language_navigation_never_accepts_network_or_non_file_uris() {
         let source = Location::Local(std::path::PathBuf::from("C:/work/source.rs"));
